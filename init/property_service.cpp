@@ -76,6 +76,12 @@
 #include "util.h"
 #include "vendor_init.h"
 
+#include <sys/ioctl.h>
+#include <linux/fs.h>
+#include <algorithm>
+#include <functional>
+#include <sstream>
+
 [[maybe_unused]] static constexpr char APPCOMPAT_OVERRIDE_PROP_FOLDERNAME[] =
         "/dev/__properties__/appcompat_override";
 [[maybe_unused]] static constexpr char APPCOMPAT_OVERRIDE_PROP_TREE_FILE[] =
@@ -115,6 +121,8 @@ static bool accept_messages = false;
 [[clang::no_destroy]] static std::thread property_service_for_system_thread;
 
 [[clang::no_destroy]] static PropertyInfoAreaFile property_info_area;
+
+static bool weaken_prop_override_security = false;
 
 struct PropertyAuditData {
     const ucred* cr;
@@ -397,13 +405,17 @@ static std::optional<uint32_t> PropertySet(const std::string& name, const std::s
     } else {
         prop_info* pi = (prop_info*)__system_property_find(name.c_str());
         if (pi != nullptr) {
-            // ro.* properties are actually "write-once".
-            if (StartsWith(name, "ro.")) {
+            // ro.* properties are actually "write-once", unless the system decides to
+            if (StartsWith(name, "ro.") && !weaken_prop_override_security &&
+                    !StartsWith(name, "ro.boot.vbmeta.")) {
                 *error = "Read-only property was already set";
                 return {PROP_ERROR_READ_ONLY_PROPERTY};
             }
 
-            __system_property_update(pi, value.c_str(), valuelen);
+            if (__system_property_update(pi, value.c_str(), valuelen) < 0) {
+                *error = "__system_property_update failed";
+                return {PROP_ERROR_SET_FAILED};
+            }
         } else {
             int rc = __system_property_add(name.c_str(), name.size(), value.c_str(), valuelen);
             if (rc < 0) {
@@ -1146,6 +1158,239 @@ static void property_initialize_ro_vendor_api_level() {
     }
 }
 
+static std::string GetVbmetaSize() {
+    std::string suffix = android::base::GetProperty("ro.boot.slot_suffix", "");
+    if (suffix.empty()) {
+        LOG(INFO) << "GetVbmetaSize: ro.boot.slot_suffix is empty";
+    }
+
+    std::string path = "/dev/block/by-name/vbmeta" + suffix;
+    LOG(INFO) << "GetVbmetaSize: Attempting to open " << path;
+
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        LOG(ERROR) << "GetVbmetaSize: Failed to open " << path << ": " << strerror(errno);
+        return "";
+    }
+
+    uint8_t header[256];
+    ssize_t n = read(fd, header, sizeof(header));
+    uint64_t size = 0;
+    if (n < 28 || memcmp(header, "AVB0", 4) != 0) {
+        LOG(ERROR) << "GetVbmetaSize: No AVB0 magic in " << path << ", falling back to partition size";
+        if (ioctl(fd, BLKGETSIZE64, &size) < 0) {
+            off_t seek_size = lseek(fd, 0, SEEK_END);
+            size = (seek_size > 0) ? static_cast<uint64_t>(seek_size) : 0;
+        }
+    } else {
+        uint64_t auth = 0, aux = 0;
+        for (int i = 12; i < 20; i++) auth = (auth << 8) | header[i];
+        for (int i = 20; i < 28; i++) aux = (aux << 8) | header[i];
+        size = 256 + auth + aux;
+        if (size < 256 || size > 1048576) {
+            LOG(ERROR) << "GetVbmetaSize: implausible AVB image size " << size
+                       << ", falling back to partition size";
+            if (ioctl(fd, BLKGETSIZE64, &size) < 0) {
+                off_t seek_size = lseek(fd, 0, SEEK_END);
+                size = (seek_size > 0) ? static_cast<uint64_t>(seek_size) : 0;
+            }
+        }
+    }
+
+    close(fd);
+
+    if (size == 0) {
+        LOG(ERROR) << "GetVbmetaSize: could not determine size of " << path;
+        return "";
+    }
+    LOG(INFO) << "GetVbmetaSize: Size of " << path << ": " << size;
+    return std::to_string(size);
+}
+
+static void SetSafetyNetProps() {
+    std::string error;
+    uint32_t res;
+
+    const std::pair<const char*, const char*> props[] = {
+        {"ro.boot.flash.locked", "1"},
+        {"ro.boot.vbmeta.device_state", "locked"},
+        {"ro.boot.vbmeta.hash_alg", "sha256"},
+        {"ro.boot.vbmeta.avb_version", "1.0"},
+        {"ro.boot.vbmeta.invalidate_on_error", "yes"},
+        {"ro.boot.verifiedbootstate", "green"},
+        {"ro.boot.veritymode", "enforcing"},
+        {"ro.boot.warranty_bit", "0"},
+        {"ro.warranty_bit", "0"},
+        {"ro.debuggable", "0"},
+        {"ro.force.debuggable", "0"},
+        {"ro.adb.secure", "1"},
+        {"ro.secure", "1"},
+        {"ro.bootimage.build.type", "user"},
+        {"ro.build.type", "user"},
+        {"ro.build.keys", "release-keys"},
+        {"ro.build.tags", "release-keys"},
+        {"ro.system.build.tags", "release-keys"},
+        {"ro.product.build.type", "user"},
+        {"ro.system_dlkm.build.type", "user"},
+        {"ro.odm.build.type", "user"},
+        {"ro.system.build.type", "user"},
+        {"ro.system_ext.build.type", "user"},
+        {"ro.vendor.build.type", "user"},
+        {"ro.vendor_dlkm.build.type", "user"},
+        {"ro.vendor.boot.warranty_bit", "0"},
+        {"ro.vendor.warranty_bit", "0"},
+        {"vendor.boot.vbmeta.device_state", "locked"},
+        {"vendor.boot.verifiedbootstate", "green"},
+        {"oplusboot.verifiedbootstate", "green"},
+        {"ro.oem_unlock_supported", "0"},
+        {"ro.crypto.state", "encrypted"},
+        {"ro.is_ever_orange", "0"},
+        {"ro.secureboot.devicelock", "1"},
+        {"ro.secureboot.lockstate", "locked"},
+        {"ro.boot.selinux", "enforcing"},
+        {"ro.build.selinux.enforce", "1"},
+#ifdef SPOOF_FIRST_API_LEVEL_32
+        {"ro.product.first_api_level", "32"}
+#endif
+    };
+
+    for (const auto& [name, value] : props) {
+        if (GetProperty(name, "") == value) {
+            continue;
+        }
+        res = PropertySetNoSocket(name, value, &error);
+        if (res == PROP_SUCCESS) {
+            LOG(INFO) << "Property '" << name << "' set successfully to '" << value << "'";
+        } else {
+            LOG(ERROR) << "Failed to set property '" << name
+                       << "' to '" << value << "': err=" << res << " (" << error << ")";
+        }
+    }
+}
+
+static std::string GenerateFallbackDigest() {
+    std::string seed = android::base::GetProperty("ro.build.id", "unknown") + "-" +
+                       android::base::GetProperty("ro.build.version.incremental", "unknown") + "-vbmeta";
+
+    std::string result;
+    std::hash<std::string> hasher;
+    for (int i = 0; i < 8; i++) {
+        uint32_t h = static_cast<uint32_t>(hasher(seed + std::to_string(i)));
+        char buf[9];
+        snprintf(buf, sizeof(buf), "%08x", h);
+        result += buf;
+    }
+    return result;
+}
+
+void LoadVbMetaOverrides() {
+    uint32_t res;
+    std::string error;
+    std::string vbmeta_size = GetVbmetaSize();
+
+    if (vbmeta_size.empty()) {
+        vbmeta_size = "4096";
+    }
+
+    std::string vbmeta_size_prop = android::base::GetProperty("ro.boot.vbmeta.size", "");
+    if (vbmeta_size_prop.empty()) {
+        res = PropertySetNoSocket("ro.boot.vbmeta.size", vbmeta_size, &error);
+        if (res == PROP_SUCCESS) {
+            LOG(INFO) << "GetVbmetaSize: Property 'ro.boot.vbmeta.size' set successfully to '" << vbmeta_size << "'";
+        } else {
+            LOG(ERROR) << "GetVbmetaSize: Failed to set property 'ro.boot.vbmeta.size' to '" << vbmeta_size
+                       << "': err=" << res << " (" << error << ")";
+        }
+    }
+
+    std::string vbmeta_digest = android::base::GetProperty("ro.boot.vbmeta.digest", "");
+    if (vbmeta_digest.empty()) {
+        std::string fallback_digest = GenerateFallbackDigest();
+        res = PropertySetNoSocket("ro.boot.vbmeta.digest", fallback_digest, &error);
+        if (res == PROP_SUCCESS) {
+            LOG(INFO) << "GetVbmetaDigest: Property 'ro.boot.vbmeta.digest' set successfully to dynamic fallback value '" << fallback_digest << "'";
+        } else {
+            LOG(ERROR) << "GetVbmetaDigest: Failed to set property 'ro.boot.vbmeta.digest' to fallback value: " << error;
+        }
+    }
+}
+
+void LoadReleaseBuildProperties() {
+    std::string error;
+    uint32_t res;
+
+    const char* FLAVOR_PROP = "ro.build.flavor";
+    std::string flavor_value = GetProperty(FLAVOR_PROP, "");
+
+    if (!flavor_value.empty()) {
+        if (flavor_value.find("lineage_") == 0) {
+            flavor_value.erase(0, std::string("lineage_").length());
+        }
+
+        size_t pos = flavor_value.find("userdebug");
+        if (pos != std::string::npos) {
+            flavor_value.replace(pos, std::string("userdebug").length(), "user");
+        }
+
+        res = PropertySetNoSocket(FLAVOR_PROP, flavor_value, &error);
+        if (res == PROP_SUCCESS) {
+            LOG(INFO) << "Property '" << FLAVOR_PROP << "' set to '" << flavor_value << "'";
+        } else {
+            LOG(ERROR) << "Failed to set property '" << FLAVOR_PROP
+                       << "' to '" << flavor_value << "': err=" << res << " (" << error << ")";
+        }
+    }
+
+    static constexpr const char* kProductNameProps[] = {
+        "ro.product.name",
+        "ro.product.system.name",
+        "ro.product.system_ext.name",
+        "ro.product.product.name",
+        "ro.product.vendor.name",
+        "ro.product.odm.name",
+        "ro.product.name_for_attestation",
+    };
+    for (const char* prop_name : kProductNameProps) {
+        std::string val = GetProperty(prop_name, "");
+        if (val.find("lineage_") == 0) {
+            val.erase(0, std::string("lineage_").length());
+            res = PropertySetNoSocket(prop_name, val, &error);
+            if (res == PROP_SUCCESS) {
+                LOG(INFO) << "Property '" << prop_name << "' set to '" << val << "'";
+            } else {
+                LOG(ERROR) << "Failed to set property '" << prop_name
+                           << "' to '" << val << "': err=" << res << " (" << error << ")";
+            }
+        }
+    }
+
+    const char* DISPLAY_ID_PROP = "ro.build.display.id";
+    std::string display_id = GetProperty(DISPLAY_ID_PROP, "");
+
+    if (!display_id.empty()) {
+        std::istringstream iss(display_id);
+        std::string token;
+        std::string numeric_build;
+
+        while (iss >> token) {
+            if (token.find('.') != std::string::npos && std::any_of(token.begin(), token.end(), ::isdigit)) {
+                numeric_build = token;
+                break;
+            }
+        }
+
+        if (!numeric_build.empty()) {
+            res = PropertySetNoSocket(DISPLAY_ID_PROP, numeric_build, &error);
+            if (res == PROP_SUCCESS) {
+                LOG(INFO) << "Property '" << DISPLAY_ID_PROP << "' set to '" << numeric_build << "'";
+            } else {
+                LOG(ERROR) << "Failed to set property '" << DISPLAY_ID_PROP
+                           << "' to '" << numeric_build << "': err=" << res << " (" << error << ")";
+            }
+        }
+    }
+}
+
 void PropertyLoadBootDefaults() {
     // We read the properties and their values into a map, in order to always allow properties
     // loaded in the later property files to override the properties in loaded in the earlier
@@ -1247,6 +1492,22 @@ void PropertyLoadBootDefaults() {
     property_derive_build_fingerprint();
     property_initialize_ro_cpu_abilist();
     property_initialize_ro_vendor_api_level();
+
+    weaken_prop_override_security = true;
+
+    // Report a valid verified boot chain to make Google SafetyNet / Play Integrity
+    // checks pass. This needs to be done before parsing the kernel cmdline as
+    // these properties are read-only and will be set to invalid values with
+    // androidboot cmdline arguments.
+    if (SPOOF_SAFETYNET) {
+        if (!IsRecoveryMode()) {
+            SetSafetyNetProps();
+        }
+    }
+
+    LoadReleaseBuildProperties();
+
+    weaken_prop_override_security = false;
 
     update_sys_usb_config();
 }
@@ -1465,6 +1726,10 @@ static void HandleInitSocket() {
                 // Always enable usb adb if device is booted with debug ramdisk.
                 update_sys_usb_config();
             }
+            weaken_prop_override_security = true;
+            LoadVbMetaOverrides();
+            weaken_prop_override_security = false;
+
             InitPropertySet("ro.persistent_properties.ready", "true");
             persistent_properties_loaded = true;
             break;
