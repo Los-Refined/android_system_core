@@ -23,6 +23,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <sstream>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -36,8 +37,6 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <wchar.h>
-#include <linux/fs.h>
-#include <sys/ioctl.h>
 
 #include <algorithm>
 #include <map>
@@ -47,7 +46,6 @@
 #include <queue>
 #include <string_view>
 #include <thread>
-#include <utility>
 #include <vector>
 
 #include <android-base/chrono_utils.h>
@@ -79,6 +77,10 @@
 #include "system/core/init/property_service.pb.h"
 #include "util.h"
 #include "vendor_init.h"
+
+#include <sys/ioctl.h>
+#include <linux/fs.h>
+#include <functional>
 
 [[maybe_unused]] static constexpr char APPCOMPAT_OVERRIDE_PROP_FOLDERNAME[] =
         "/dev/__properties__/appcompat_override";
@@ -125,7 +127,9 @@ struct PropertyAuditData {
     const char* name;
 };
 
-static bool weaken_prop_override_security = false;
+// Internal init work may update read-only properties, but the permission window must never be
+// visible to the property-service socket workers.
+static thread_local bool allow_ro_property_override = false;
 
 static int PropertyAuditCallback(void* data, security_class_t /*cls*/, char* buf, size_t len) {
     auto* d = reinterpret_cast<PropertyAuditData*>(data);
@@ -404,8 +408,8 @@ static std::optional<uint32_t> PropertySet(const std::string& name, const std::s
         prop_info* pi = (prop_info*)__system_property_find(name.c_str());
         if (pi != nullptr) {
             // ro.* properties are actually "write-once", unless the system decides to
-            if (StartsWith(name, "ro.") && !weaken_prop_override_security &&
-                !StartsWith(name, "ro.boot.vbmeta.")) {
+            if (StartsWith(name, "ro.") && !allow_ro_property_override &&
+                    !StartsWith(name, "ro.boot.vbmeta.")) {
                 *error = "Read-only property was already set";
                 return {PROP_ERROR_READ_ONLY_PROPERTY};
             }
@@ -541,8 +545,7 @@ uint32_t CheckPermissions(const std::string& name, const std::string& value,
     const char* type = nullptr;
     property_info_area->GetPropertyInfo(name.c_str(), &target_context, &type);
 
-    if (!is_exempt(name, source_context) &&
-        !CheckMacPerms(name, target_context, source_context.c_str(), cr)) {
+    if (!is_exempt(name, source_context) && !CheckMacPerms(name, target_context, source_context.c_str(), cr)) {
         // Info about contexts are available also in the selinux denials in the kernel message,
         // but they may be suppressed by the ratelimiter, in which case this log from init can be
         // helpful.
@@ -618,7 +621,7 @@ uint32_t HandlePropertySetNoSocket(const std::string& name, const std::string& v
 }
 
 static void handle_property_set_fd(int fd) {
-    static constexpr uint32_t kDefaultSocketTimeout = 5000; /* ms */
+    static constexpr uint32_t kDefaultSocketTimeout = 8000; /* ms */
 
     int s = accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
     if (s == -1) {
@@ -878,6 +881,10 @@ static void LoadPropertiesFromSecondStageRes(std::map<std::string, std::string>*
 // on runtime.
 static void update_sys_usb_config() {
     // emulators don't have USB, they enable adb another way.
+    const char* DEBUG_PROP = "persist.sys.losrefined_debug_enabled";
+    std::string debug_value = GetProperty(DEBUG_PROP, "0");
+    bool debug_enabled = debug_value == "1";
+
     const bool add_adb_func = android::base::GetBoolProperty("ro.debuggable", false) &&
                               android::base::GetBoolProperty("ro.adb.has_usb", true);
 
@@ -885,8 +892,9 @@ static void update_sys_usb_config() {
     // b/150130503, add (config == "none") condition here to prevent appending
     // ",adb" if "none" is explicitly defined in default prop.
     if (config.empty() || config == "none") {
-        InitPropertySet("persist.sys.usb.config", add_adb_func ? "adb" : "none");
-    } else if (add_adb_func && config.find("adb") == std::string::npos &&
+        InitPropertySet("persist.sys.usb.config",
+                        (add_adb_func || debug_enabled) ? "adb" : "none");
+    } else if ((add_adb_func || debug_enabled) && config.find("adb") == std::string::npos &&
                config.length() + 4 < PROP_VALUE_MAX) {
         config.append(",adb");
         InitPropertySet("persist.sys.usb.config", config);
@@ -1257,13 +1265,15 @@ static void SetSafetyNetProps() {
         {"oplusboot.verifiedbootstate", "green"},
         {"ro.oem_unlock_supported", "0"},
         {"ro.crypto.state", "encrypted"},
-        {"ro.boot.flash.locked", "1"},
         {"ro.is_ever_orange", "0"},
         {"ro.secureboot.devicelock", "1"},
         {"ro.secureboot.lockstate", "locked"},
         {"ro.boot.selinux", "enforcing"},
         {"ro.build.selinux", "1"},
-        {"ro.build.selinux.enforce", "1"}
+        {"ro.build.selinux.enforce", "1"},
+#ifdef SPOOF_FIRST_API_LEVEL_32
+        {"ro.product.first_api_level", "32"}
+#endif
     };
 
     for (const auto& [name, value] : props) {
@@ -1277,11 +1287,32 @@ static void SetSafetyNetProps() {
     }
 }
 
+static std::string GenerateFallbackDigest() {
+    std::string seed = android::base::GetProperty("ro.build.id", "unknown") + "-" +
+                       android::base::GetProperty("ro.build.version.incremental", "unknown") + "-vbmeta";
+
+    std::string result;
+    std::hash<std::string> hasher;
+    for (int i = 0; i < 8; i++) {
+        uint32_t h = static_cast<uint32_t>(hasher(seed + std::to_string(i)));
+        char buf[9];
+        snprintf(buf, sizeof(buf), "%08x", h);
+        result += buf;
+    }
+    return result;
+}
+
 void LoadVbMetaOverrides() {
     uint32_t res;
     std::string error;
     std::string vbmeta_size = GetVbmetaSize();
-    if (!vbmeta_size.empty()) {
+
+    if (vbmeta_size.empty()) {
+        vbmeta_size = "4096";
+    }
+
+    std::string vbmeta_size_prop = android::base::GetProperty("ro.boot.vbmeta.size", "");
+    if (vbmeta_size_prop.empty()) {
         res = PropertySetNoSocket("ro.boot.vbmeta.size", vbmeta_size, &error);
         if (res == PROP_SUCCESS) {
             LOG(INFO) << "GetVbmetaSize: Property 'ro.boot.vbmeta.size' set successfully to '" << vbmeta_size << "'";
@@ -1289,8 +1320,103 @@ void LoadVbMetaOverrides() {
             LOG(ERROR) << "GetVbmetaSize: Failed to set property 'ro.boot.vbmeta.size' to '" << vbmeta_size
                        << "': err=" << res << " (" << error << ")";
         }
-    } else {
-        LOG(INFO) << "GetVbmetaSize: Failed to get vbmeta size";
+    }
+
+    std::string vbmeta_digest = android::base::GetProperty("ro.boot.vbmeta.digest", "");
+    if (vbmeta_digest.empty()) {
+        std::string fallback_digest = GenerateFallbackDigest();
+        res = PropertySetNoSocket("ro.boot.vbmeta.digest", fallback_digest, &error);
+        if (res == PROP_SUCCESS) {
+            LOG(INFO) << "GetVbmetaDigest: Property 'ro.boot.vbmeta.digest' set successfully to dynamic fallback value '" << fallback_digest << "'";
+        } else {
+            LOG(ERROR) << "GetVbmetaDigest: Failed to set property 'ro.boot.vbmeta.digest' to fallback value: " << error;
+        }
+    }
+}
+
+void LoadDebugProperties() {
+    const char* DEBUG_PROP = "persist.sys.losrefined_debug_enabled";
+    std::string error;
+    uint32_t res;
+
+    std::string debug_value = GetProperty(DEBUG_PROP, "0");
+    bool debug_enabled = debug_value == "1";
+    LOG(INFO) << DEBUG_PROP << " = " << debug_value;
+
+    const std::pair<const char*, const char*> debug_props[] = {
+        {"service.adb.root", debug_enabled ? "1" : "0"},
+        {"ro.adb.secure", debug_enabled ? "0" : "1"},
+        {"ro.debuggable", debug_enabled ? "1" : "0"},
+        {"ro.force.debuggable", debug_enabled ? "1" : "0"}
+    };
+
+    for (const auto& [name, value] : debug_props) {
+        res = PropertySetNoSocket(name, value, &error);
+        if (res == PROP_SUCCESS) {
+            LOG(INFO) << "Debug property '" << name << "' set to '" << value << "'";
+        } else {
+            LOG(ERROR) << "Failed to set debug property '" << name
+                       << "' to '" << value << "': err=" << res << " (" << error << ")";
+        }
+    }
+}
+
+void LoadReleaseBuildProperties() {
+    std::string error;
+    uint32_t res;
+
+    const char* FLAVOR_PROP = "ro.build.flavor";
+    std::string flavor_value = GetProperty(FLAVOR_PROP, "");
+
+    if (!flavor_value.empty()) {
+        static constexpr const char* kRomFlavorPrefixes[] = {
+            "lineage_", "losrefined_", "los_refined_",
+        };
+        for (const char* prefix : kRomFlavorPrefixes) {
+            if (flavor_value.find(prefix) == 0) {
+                flavor_value.erase(0, strlen(prefix));
+                break;
+            }
+        }
+
+        size_t pos = flavor_value.find("userdebug");
+        if (pos != std::string::npos) {
+            flavor_value.replace(pos, std::string("userdebug").length(), "user");
+        }
+
+        res = PropertySetNoSocket(FLAVOR_PROP, flavor_value, &error);
+        if (res == PROP_SUCCESS) {
+            LOG(INFO) << "Property '" << FLAVOR_PROP << "' set to '" << flavor_value << "'";
+        } else {
+            LOG(ERROR) << "Failed to set property '" << FLAVOR_PROP
+                       << "' to '" << flavor_value << "': err=" << res << " (" << error << ")";
+        }
+    }
+
+    const char* DISPLAY_ID_PROP = "ro.build.display.id";
+    std::string display_id = GetProperty(DISPLAY_ID_PROP, "");
+
+    if (!display_id.empty()) {
+        std::istringstream iss(display_id);
+        std::string token;
+        std::string numeric_build;
+
+        while (iss >> token) {
+            if (token.find('.') != std::string::npos && std::any_of(token.begin(), token.end(), ::isdigit)) {
+                numeric_build = token;
+                break;
+            }
+        }
+
+        if (!numeric_build.empty()) {
+            res = PropertySetNoSocket(DISPLAY_ID_PROP, numeric_build, &error);
+            if (res == PROP_SUCCESS) {
+                LOG(INFO) << "Property '" << DISPLAY_ID_PROP << "' set to '" << numeric_build << "'";
+            } else {
+                LOG(ERROR) << "Failed to set property '" << DISPLAY_ID_PROP
+                           << "' to '" << numeric_build << "': err=" << res << " (" << error << ")";
+            }
+        }
     }
 }
 
@@ -1388,8 +1514,8 @@ void PropertyLoadBootDefaults() {
         }
     }
 
-    // Weaken property override security during execution of the vendor init extension
-    weaken_prop_override_security = true;
+    const bool previous_override_state = allow_ro_property_override;
+    allow_ro_property_override = true;
 
     // Update with vendor-specific property runtime overrides
     vendor_load_properties();
@@ -1409,8 +1535,9 @@ void PropertyLoadBootDefaults() {
       }
     }
 
-    // Restore the normal property override security after init extension is executed
-    weaken_prop_override_security = false;
+    LoadReleaseBuildProperties();
+
+    allow_ro_property_override = previous_override_state;
 
     update_sys_usb_config();
 }
@@ -1621,6 +1748,9 @@ static void HandleInitSocket() {
             for (const auto& property_record : persistent_properties.properties()) {
                 auto const& prop_name = property_record.name();
                 auto const& prop_value = property_record.value();
+                if (prop_name == "persist.adb.tls_server.enable") {
+                    continue;
+                }
                 InitPropertySet(prop_name, prop_value);
             }
 
@@ -1629,12 +1759,13 @@ static void HandleInitSocket() {
                 // Always enable usb adb if device is booted with debug ramdisk.
                 update_sys_usb_config();
             }
+            const bool previous_override_state = allow_ro_property_override;
+            allow_ro_property_override = true;
 
-            weaken_prop_override_security = true;
-
+            LoadDebugProperties();
             LoadVbMetaOverrides();
 
-            weaken_prop_override_security = false;
+            allow_ro_property_override = previous_override_state;
 
             InitPropertySet("ro.persistent_properties.ready", "true");
             persistent_properties_loaded = true;
